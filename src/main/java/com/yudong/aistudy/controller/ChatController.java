@@ -18,7 +18,6 @@ public class ChatController {
     @PostMapping("/ask")
     public Result<ChatAnswerVO> ask(@RequestBody ChatAskDTO dto) {
         RetrieveFilter filter = new RetrieveFilter();
-        filter.setUserId(dto.getUserId());
         filter.setKnowledgeBaseId(dto.getKnowledgeBaseId());
         filter.setKnowledgeBaseIds(dto.getKnowledgeBaseIds());
         filter.setDocumentId(dto.getDocumentId());

@@ -40,6 +40,9 @@ public class Document {
 
     private String processError;
 
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private String processToken;
+
     private LocalDateTime createTime;
 
     private LocalDateTime updateTime;

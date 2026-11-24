@@ -1,8 +1,6 @@
 package com.yudong.aistudy.service.impl;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.yudong.aistudy.mapper.EvalCaseResultMapper;
-import com.yudong.aistudy.mapper.EvalRunMapper;
+import com.yudong.aistudy.service.EvalRunAccessService;
 import com.yudong.aistudy.model.entity.EvalCaseResult;
 import com.yudong.aistudy.model.entity.EvalRun;
 import com.yudong.aistudy.model.vo.eval.EvalDiagnosisItemVO;
@@ -23,30 +21,15 @@ public class EvalDiagnosisServiceImpl implements EvalDiagnosisService {
     private static final long SLOW_CASE_LATENCY_MS = 5000L;
     private static final double SLOW_RUN_LATENCY_MS = 5000.0;
 
-    private final EvalRunMapper evalRunMapper;
+    private final EvalRunAccessService runAccess;
 
-    private final EvalCaseResultMapper evalCaseResultMapper;
-
-    public EvalDiagnosisServiceImpl(EvalRunMapper evalRunMapper, EvalCaseResultMapper evalCaseResultMapper) {
-        this.evalRunMapper = evalRunMapper;
-        this.evalCaseResultMapper = evalCaseResultMapper;
+    public EvalDiagnosisServiceImpl(EvalRunAccessService runAccess) {
+        this.runAccess = runAccess;
     }
 
     @Override
     public EvalRunDiagnosisVO diagnose(Long runId) {
-        if (runId == null) {
-            throw new IllegalArgumentException("runId is required");
-        }
-
-        EvalRun run = evalRunMapper.selectById(runId);
-        if (run == null) {
-            throw new IllegalArgumentException("eval run not found: " + runId);
-        }
-
-        List<EvalCaseResult> results = evalCaseResultMapper.selectList(new LambdaQueryWrapper<EvalCaseResult>()
-                .eq(EvalCaseResult::getRunId, runId)
-                .orderByAsc(EvalCaseResult::getId));
-        return diagnose(run, results);
+        return diagnose(runAccess.requireRun(runId), runAccess.listResults(runId));
     }
 
     EvalRunDiagnosisVO diagnose(EvalRun run, List<EvalCaseResult> results) {

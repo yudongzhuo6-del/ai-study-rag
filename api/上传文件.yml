@@ -1,0 +1,30 @@
+info:
+  name: 上传文件
+  type: http
+  seq: 2
+
+http:
+  method: POST
+  url: http://localhost:8080/file/upload
+  body:
+    type: multipart-form
+    data:
+      - name: userId
+        type: text
+        value: "1"
+      - name: knowledgeBaseId
+        type: text
+        value: "1"
+      - name: file
+        type: file
+        value:
+          - /Users/zhuoyudong/IdeaProjects/ai-study-rag/docs/RAG手动上传测试.txt
+        contentType: text/plain; charset=utf-8
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

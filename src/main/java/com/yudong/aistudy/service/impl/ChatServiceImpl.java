@@ -31,6 +31,12 @@ public class ChatServiceImpl implements ChatService {
     private DocumentRetrieveService documentRetrieveService;
 
     @Autowired
+    private com.yudong.aistudy.service.RetrievalScopeService retrievalScopes;
+
+    @Autowired
+    private com.yudong.aistudy.service.RetrievalResultGuard resultGuard;
+
+    @Autowired
     private RealLlmService realLlmService;
 
     @Autowired
@@ -44,8 +50,11 @@ public class ChatServiceImpl implements ChatService {
 
     @Override
     public ChatAnswerVO ask(String question, RetrieveFilter filter) {
+        RetrieveFilter scope = retrievalScopes.resolve(filter);
+        // Preserve the caller's original filters: a resolved empty intersection must not
+        // be interpreted by the top-level resolver as an unspecified document range.
         RetrieveResult retrieveResult = documentRetrieveService.retrieve(question, filter);
-        List<RetrievedChunk> retrievedChunks = retrieveResult.getChunks();
+        List<RetrievedChunk> retrievedChunks = resultGuard.revalidate(retrieveResult.getChunks(), scope);
         List<CompressedContext> compressedContexts = contextCompressionService.compress(question, retrievedChunks);
 
         StringBuilder contextBuilder = new StringBuilder();
@@ -87,7 +96,9 @@ public class ChatServiceImpl implements ChatService {
         }
 
         String context = contextBuilder.toString();
+        resultGuard.requireUnchanged(retrievedChunks, scope);
         String answer = realLlmService.chat(question, context);
+        resultGuard.requireUnchanged(retrievedChunks, scope);
         CitationValidationResult citationValidationResult = citationValidator.validate(answer, sources);
         log.info(
                 "Citation validation result: valid={}, missingCitation={}, citedIndexes={}, invalidIndexes={}, sourceCount={}",
@@ -121,6 +132,7 @@ public class ChatServiceImpl implements ChatService {
             }
         }
 
+        resultGuard.requireUnchanged(retrievedChunks, scope);
         ChatAnswerVO vo = new ChatAnswerVO();
         vo.setQuestion(question);
         vo.setAnswer(answer);

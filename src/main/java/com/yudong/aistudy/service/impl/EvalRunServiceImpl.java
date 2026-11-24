@@ -1,6 +1,5 @@
 package com.yudong.aistudy.service.impl;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -29,6 +28,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import com.yudong.aistudy.common.exception.BusinessException;
+import com.yudong.aistudy.mapper.EvalDatasetMapper;
+import com.yudong.aistudy.model.entity.EvalDataset;
+import com.yudong.aistudy.service.RetrievalScopeService;
+import com.yudong.aistudy.security.CurrentUser;
+import org.springframework.http.HttpStatus;
+import org.springframework.transaction.annotation.Transactional;
+
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
@@ -56,6 +63,10 @@ public class EvalRunServiceImpl implements EvalRunService {
 
     private final ObjectMapper objectMapper;
 
+    private final EvalDatasetMapper datasetMapper;
+    private final RetrievalScopeService retrievalScope;
+    private final CurrentUser currentUser;
+
     public EvalRunServiceImpl(EvalCaseMapper evalCaseMapper,
                               EvalRunMapper evalRunMapper,
                               EvalCaseResultMapper evalCaseResultMapper,
@@ -63,7 +74,11 @@ public class EvalRunServiceImpl implements EvalRunService {
                               CitationValidator citationValidator,
                               EvalMetricService evalMetricService,
                               EvalJudgeService evalJudgeService,
-                              ObjectMapper objectMapper) {
+                              ObjectMapper objectMapper, EvalDatasetMapper datasetMapper,
+                              RetrievalScopeService retrievalScope, CurrentUser currentUser) {
+        this.datasetMapper = datasetMapper;
+        this.retrievalScope = retrievalScope;
+        this.currentUser = currentUser;
         this.evalCaseMapper = evalCaseMapper;
         this.evalRunMapper = evalRunMapper;
         this.evalCaseResultMapper = evalCaseResultMapper;
@@ -75,17 +90,34 @@ public class EvalRunServiceImpl implements EvalRunService {
     }
 
     @Override
+    @Transactional
     public EvalRunSummaryVO run(EvalRunCreateDTO dto) {
+        Long userId = currentUser.requireUserId();
         if (dto == null || dto.getDatasetId() == null) {
             throw new IllegalArgumentException("datasetId is required");
         }
 
-        List<EvalCase> cases = evalCaseMapper.selectList(new LambdaQueryWrapper<EvalCase>()
-                .eq(EvalCase::getDatasetId, dto.getDatasetId())
-                .eq(EvalCase::getEnabled, 1)
-                .orderByAsc(EvalCase::getId));
+        EvalDataset dataset = datasetMapper.lockOwned(dto.getDatasetId());
+        if (dataset == null) {
+            throw new BusinessException(HttpStatus.NOT_FOUND, "Evaluation resource not found");
+        }
+
+        RetrieveFilter filter = dto.getFilter() == null ? new RetrieveFilter() : dto.getFilter();
+        retrievalScope.resolve(filter);
+        Long knowledgeBaseId = dataset.getKnowledgeBaseId();
+        if (knowledgeBaseId != null) {
+            if (filter.effectiveKnowledgeBaseIds().stream().anyMatch(id -> !knowledgeBaseId.equals(id))) {
+                throw new BusinessException(HttpStatus.BAD_REQUEST, "Filter is outside the dataset knowledge base");
+            }
+            filter.setKnowledgeBaseIds(List.of(knowledgeBaseId));
+            filter.setKnowledgeBaseId(null);
+        }
+        filter.setUserId(userId);
+        dto.setFilter(filter);
+        List<EvalCase> cases = evalCaseMapper.selectEnabledByOwnedDataset(dto.getDatasetId());
 
         EvalRun run = new EvalRun();
+        run.setUserId(userId);
         run.setDatasetId(dto.getDatasetId());
         run.setRunName(dto.getRunName());
         run.setConfigSnapshot(toJson(dto));
@@ -108,7 +140,7 @@ public class EvalRunServiceImpl implements EvalRunService {
         int judgeCount = 0;
 
         for (EvalCase evalCase : cases) {
-            EvalCaseResult caseResult = executeCase(run.getId(), evalCase, dto.getFilter(), DEFAULT_TOP_K);
+            EvalCaseResult caseResult = executeCase(run.getId(), evalCase, filter, DEFAULT_TOP_K);
             evalCaseResultMapper.insert(caseResult);
 
             recallSum += valueOrZero(caseResult.getRecallAt5());
@@ -160,19 +192,28 @@ public class EvalRunServiceImpl implements EvalRunService {
             result.setInvalidCitations(toJson(citationResult.getInvalidIndexes()));
             result.setLatencyMs(latencyMs);
             applyJudgeResult(result, evalCase, answerVO, sources, citationResult);
+        } catch (BusinessException e) {
+            if (e.getStatus() == HttpStatus.UNAUTHORIZED || e.getStatus() == HttpStatus.FORBIDDEN
+                    || e.getStatus() == HttpStatus.NOT_FOUND) {
+                throw e;
+            }
+            markCaseFailed(result, runId, evalCase, start, e);
         } catch (Exception e) {
-            long latencyMs = System.currentTimeMillis() - start;
-            log.warn("Eval case failed: runId={}, caseId={}", runId, evalCase.getId(), e);
-            result.setRecallAt5(0.0);
-            result.setHitAt5(0);
-            result.setMrr(0.0);
-            result.setCitationValid(0);
-            result.setMissingCitation(0);
-            result.setLatencyMs(latencyMs);
-            result.setErrorMessage(e.getMessage());
+            markCaseFailed(result, runId, evalCase, start, e);
         }
-
         return result;
+    }
+
+    private void markCaseFailed(EvalCaseResult result, Long runId, EvalCase evalCase, long start, Exception e) {
+        long latencyMs = System.currentTimeMillis() - start;
+        log.warn("Eval case failed: runId={}, caseId={}", runId, evalCase.getId(), e);
+        result.setRecallAt5(0.0);
+        result.setHitAt5(0);
+        result.setMrr(0.0);
+        result.setCitationValid(0);
+        result.setMissingCitation(0);
+        result.setLatencyMs(latencyMs);
+        result.setErrorMessage(e.getMessage());
     }
 
     private void applyJudgeResult(EvalCaseResult result,

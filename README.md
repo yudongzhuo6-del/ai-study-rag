@@ -129,45 +129,51 @@ macOS / Linux：
 ./mvnw spring-boot:run
 ```
 
-启动后访问连通性测试接口：
+启动前还需要配置 JWT RSA 密钥，生成方法见 [用户认证与隔离实践](docs/用户认证与隔离实践.md)。
+启动后，业务接口（包含 `/test`）都需要登录获得的 Bearer Token：
 
 ```bash
-curl http://localhost:8080/test
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/test
 ```
 
 ## 使用示例
 
+已实现注册、登录和 JWT 认证。先调用 `POST /auth/register`、`POST /auth/login`，把返回的
+`data.accessToken` 保存到 `TOKEN` 环境变量，然后调用下列接口。完整步骤见
+[用户认证与隔离实践](docs/用户认证与隔离实践.md)。
+知识库和文档的用户数据隔离尚未实施；现有 `userId` 参数仍用于原有业务逻辑，不代表可信的当前用户身份。
+
 ### 上传文档
 
-知识库记录必须已存在，且属于传入的用户。上传成功后，文档会进入后台处理队列。
+知识库记录必须已存在，且属于当前登录用户。上传成功后，文档会进入后台处理队列。
 
 ```bash
 curl -X POST "http://localhost:8080/file/upload" \
+  -H "Authorization: Bearer $TOKEN" \
   -F "file=@example.pdf" \
-  -F "userId=1" \
   -F "knowledgeBaseId=1"
 ```
 
 文档状态：`0=PENDING`、`1=SUCCESS`、`2=FAILED`、`3=PROCESSING`。
 
 ```bash
-curl "http://localhost:8080/document/1/status?userId=1"
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:8080/document/1/status"
 ```
 
 失败的文档可以重新提交处理：
 
 ```bash
-curl -X POST "http://localhost:8080/document/1/retry?userId=1"
+curl -X POST -H "Authorization: Bearer $TOKEN" "http://localhost:8080/document/1/retry"
 ```
 
 ### 知识库问答
 
 ```bash
 curl -X POST "http://localhost:8080/chat/ask" \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "question": "Redis 在这个项目中的作用是什么？",
-    "userId": 1,
     "knowledgeBaseId": 1
   }'
 ```
@@ -178,6 +184,8 @@ curl -X POST "http://localhost:8080/chat/ask" \
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
+| `POST` | `/auth/register` | 注册，允许匿名访问 |
+| `POST` | `/auth/login` | 登录并获得 JWT，允许匿名访问 |
 | `GET` | `/test` | 服务连通性测试 |
 | `POST` | `/file/upload` | 上传并异步处理文档 |
 | `GET` | `/file/{documentId}/download-url` | 获取 MinIO 临时下载地址 |
@@ -200,6 +208,8 @@ curl -X POST "http://localhost:8080/chat/ask" \
 
 | 配置前缀 | 作用 |
 | --- | --- |
+| `security.jwt.*` | RSA 密钥、签发者、接收方和令牌有效期 |
+| `security.cors.allowed-origins` | 允许的浏览器跨域来源，默认不允许跨域 |
 | `llm.*` | 回答模型地址、模型名和密钥 |
 | `openai.embedding.*` | Embedding API 配置 |
 | `storage.minio.*` | MinIO 连接和下载链接有效期 |
@@ -243,13 +253,41 @@ src/main/java/com/yudong/aistudy
 
 ## 测试与构建
 
-运行测试：
+运行单元测试（不需要 Docker、数据库或模型密钥）：
 
 ```powershell
 .\mvnw.cmd test
 ```
 
-打包：
+运行完整验证（单元测试 + Testcontainers 集成测试）：
+
+```bash
+./mvnw verify
+```
+
+需要先启动 Docker Desktop；无需执行 `docker compose up`，也不需要 `.env` 或真实 API Key。
+首次执行会下载测试依赖和容器镜像。Docker 不可用时集成测试会失败，不会静默跳过。
+测试使用独立的 MySQL、Redis、MinIO、Qdrant 容器和随机端口，不挂载本地数据卷，
+不会操作日常开发数据库。测试结束后自动清理这些临时容器。
+
+`DocumentPipelineIT` 验证空数据库的 Flyway 迁移、Qdrant 自动建集合、HTTP 文件上传、
+异步向量化、Redis Embedding 缓存命中与缓存失效、原文件下载、归属校验、重复上传、
+文档删除后的跨服务清理，以及模型失败后的重试。外部 Embedding API 使用本地 HTTP
+模拟服务返回固定的 1024 维向量；四项基础服务均真实运行。这验证的是系统协作，
+不代表真实模型的回答质量或真实供应商 API 的可用性。
+
+只运行集成测试：
+
+```bash
+./mvnw -DskipTests package
+./mvnw -Dit.test=DocumentPipelineIT failsafe:integration-test failsafe:verify
+```
+
+集成测试报告位于 `target/failsafe-reports/`，单元测试报告位于 `target/surefire-reports/`。
+原来的 `AiStudyRagApplicationTests` 启动检查已并入隔离的集成测试，不再连接日常开发库。
+Testcontainers 使用 1.21.4，以兼容 Docker 29（[官方发布说明](https://github.com/testcontainers/testcontainers-java/releases/tag/1.21.4)）。
+
+仅打包并运行单元测试（不运行集成测试）：
 
 ```powershell
 .\mvnw.cmd clean package
@@ -259,8 +297,10 @@ macOS / Linux 将  `.\mvnw.cmd` 替换为 `./mvnw`。
 
 ## 注意事项
 
-- 项目目前未集成登录鉴权，接口中的 `userId` 是业务归属校验参数，不等同于可信身份认证。
-- `/document/list` 与 `/document/add` 属于较早期接口，当前未按用户隔离；对外部署前应补充鉴权和访问控制。
+- 业务接口使用 JWT Bearer 认证，数据归属以服务端认证身份为准。旧的 `POST /document/add` 已关闭，上传请使用 `POST /file/upload`。
+- 评测运行、结果和诊断仅对有权访问数据集的运行所有者开放。Flyway V7 和 V8 保留旧数据集及运行记录，历史归属留空，普通用户无法访问这些记录。
+- 评测绑定知识库时，检索限定在该知识库。运行期间会锁定数据集，避免同时修改或删除，请控制单次评测的用例数量。
+
 - 生产环境应替换默认 MinIO 凭据，并通过 Secret 管理服务注入全部 API Key 和数据库密码。//secret是比环境变量更高级的安全配置
 - `mybatis-plus.configuration.log-impl` 当前会输出 SQL，生产环境建议关闭或调整日志级别。
 

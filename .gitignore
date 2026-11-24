@@ -47,3 +47,5 @@ application-secret.properties
 
 # Local database migration backups
 .migration-backups/
+
+.DS_Store

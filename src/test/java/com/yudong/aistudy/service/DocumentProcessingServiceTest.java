@@ -1,102 +1,108 @@
 package com.yudong.aistudy.service;
 
-import com.baomidou.mybatisplus.core.MybatisConfiguration;
-import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
-import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
-import com.yudong.aistudy.common.exception.BusinessException;
 import com.yudong.aistudy.mapper.DocumentMapper;
-import com.yudong.aistudy.model.DocumentStatus;
+import com.yudong.aistudy.model.DocumentTask;
 import com.yudong.aistudy.model.entity.Document;
-import org.apache.ibatis.builder.MapperBuilderAssistant;
-import org.junit.jupiter.api.BeforeAll;
+import com.yudong.aistudy.common.exception.BusinessException;
 import org.junit.jupiter.api.Test;
-import org.springframework.http.HttpStatus;
-
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.isNull;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.*;
 
 class DocumentProcessingServiceTest {
+    private final DocumentMapper mapper = mock(DocumentMapper.class);
+    private final DocumentChunkService chunks = mock(DocumentChunkService.class);
+    private final DocumentAccessService access = mock(DocumentAccessService.class);
 
-    @BeforeAll
-    static void initTableInfo() {
-        // Mockito mapper mocks do not initialize MyBatis-Plus entity metadata.
-        MapperBuilderAssistant assistant = new MapperBuilderAssistant(
-                new MybatisConfiguration(), "DocumentProcessingServiceTest");
-        assistant.setCurrentNamespace(DocumentMapper.class.getName());
-        TableInfoHelper.initTableInfo(assistant, Document.class);
+    @Test
+    void acceptedTaskClaimsBeforeProcessing() {
+        Document document = document(0);
+        when(mapper.selectProcessable(1L)).thenReturn(document);
+        when(mapper.reserveTask(any())).thenReturn(1);
+        when(mapper.transitionTask(any(), eq(0), eq(3), isNull())).thenReturn(1);
+        assertThat(service(Runnable::run).submit(1L)).isTrue();
+        verify(chunks).processDocument(argThat(task -> task.documentId() == 1L && task.userId() == 7L
+                && task.knowledgeBaseId() == 10L && task.token() != null));
     }
 
     @Test
-    void submittedTaskClaimsAndProcessesDocument() {
-        DocumentMapper mapper = mock(DocumentMapper.class);
-        DocumentChunkService chunkService = mock(DocumentChunkService.class);
-        Document document = document(1L, 7L, DocumentStatus.PENDING);
-        when(mapper.selectById(1L)).thenReturn(document);
-        when(mapper.update(isNull(), any(LambdaUpdateWrapper.class))).thenReturn(1);
-        Executor directExecutor = Runnable::run;
-        DocumentProcessingService service = new DocumentProcessingService(directExecutor, mapper, chunkService);
-
-        assertTrue(service.submit(1L));
-
-        verify(chunkService).processDocument(1L, document.getObjectKey());
+    void rejectedQueueFailsOnlyReservedAttempt() {
+        when(mapper.selectProcessable(1L)).thenReturn(document(0));
+        when(mapper.reserveTask(any())).thenReturn(1);
+        assertThat(service(command -> { throw new RejectedExecutionException(); }).submit(1L)).isFalse();
+        verify(mapper).transitionTask(any(DocumentTask.class), eq(0), eq(2), contains("queue is full"));
+        verifyNoInteractions(chunks);
     }
 
     @Test
-    void rejectedTaskMarksPendingDocumentAsFailed() {
-        DocumentMapper mapper = mock(DocumentMapper.class);
-        DocumentChunkService chunkService = mock(DocumentChunkService.class);
-        when(mapper.selectById(1L)).thenReturn(document(1L, 7L, DocumentStatus.PENDING));
-        when(mapper.update(isNull(), any(LambdaUpdateWrapper.class))).thenReturn(1);
-        Executor rejectingExecutor = command -> { throw new RejectedExecutionException("full"); };
-        DocumentProcessingService service = new DocumentProcessingService(rejectingExecutor, mapper, chunkService);
-
-        assertFalse(service.submit(1L));
-
-        verify(mapper).update(isNull(), any(LambdaUpdateWrapper.class));
+    void missingOrInvalidStateNeverEnqueues() {
+        Executor executor = mock(Executor.class);
+        assertThat(service(executor).submit(1L)).isFalse();
+        when(mapper.selectProcessable(1L)).thenReturn(document(1));
+        assertThat(service(executor).submit(1L)).isFalse();
+        verifyNoInteractions(executor, chunks);
     }
 
     @Test
-    void failedDocumentCanBeRetried() {
-        DocumentMapper mapper = mock(DocumentMapper.class);
-        DocumentChunkService chunkService = mock(DocumentChunkService.class);
-        Document failed = document(1L, 7L, DocumentStatus.FAILED);
-        Document pending = document(1L, 7L, DocumentStatus.PENDING);
-        when(mapper.selectById(1L)).thenReturn(failed, pending, pending);
-        when(mapper.update(isNull(), any(LambdaUpdateWrapper.class))).thenReturn(1);
-        Executor queuedExecutor = command -> { };
-        DocumentProcessingService service = new DocumentProcessingService(queuedExecutor, mapper, chunkService);
-
-        assertEquals(DocumentStatus.PENDING, service.retry(1L, 7L).getStatus());
+    void failedReservationOrClaimCannotProcess() {
+        when(mapper.selectProcessable(1L)).thenReturn(document(0));
+        assertThat(service(Runnable::run).submit(1L)).isFalse();
+        when(mapper.reserveTask(any())).thenReturn(1);
+        assertThat(service(Runnable::run).submit(1L)).isTrue();
+        verifyNoInteractions(chunks);
     }
 
     @Test
-    void successfulDocumentCannotBeRetried() {
-        DocumentMapper mapper = mock(DocumentMapper.class);
-        DocumentChunkService chunkService = mock(DocumentChunkService.class);
-        when(mapper.selectById(1L)).thenReturn(document(1L, 7L, DocumentStatus.SUCCESS));
-        DocumentProcessingService service = new DocumentProcessingService(Runnable::run, mapper, chunkService);
-
-        BusinessException exception = assertThrows(BusinessException.class, () -> service.retry(1L, 7L));
-
-        assertEquals(HttpStatus.CONFLICT, exception.getStatus());
+    void retryRequiresFailedOwnedDocument() {
+        when(access.requireOwnedDocument(1L)).thenReturn(document(1));
+        assertThrows(BusinessException.class, () -> service(Runnable::run).retry(1L));
+        verifyNoInteractions(mapper, chunks);
     }
 
-    private Document document(Long id, Long userId, int status) {
+    @Test
+    void failedConditionalRetryNeverSubmitsTask() {
+        when(access.requireOwnedDocument(1L)).thenReturn(document(2));
+        Executor executor = mock(Executor.class);
+        assertThrows(BusinessException.class, () -> service(executor).retry(1L));
+        verify(mapper).retryOwned(1L, 7L, 10L);
+        verifyNoInteractions(executor, chunks);
+    }
+
+    @Test
+    void retryReservesNewAttempt() {
+        when(access.requireOwnedDocument(1L)).thenReturn(document(2), document(0));
+        when(mapper.retryOwned(1L, 7L, 10L)).thenReturn(1);
+        when(mapper.selectProcessable(1L)).thenReturn(document(0));
+        when(mapper.reserveTask(any())).thenReturn(1);
+        Executor executor = mock(Executor.class);
+        assertThat(service(executor).retry(1L).getStatus()).isZero();
+        verify(executor).execute(any());
+    }
+
+    @Test
+    void staleRecoveryScanCannotEnqueueAnotherGeneration() {
+        Document snapshot = document(3);
+        snapshot.setProcessToken("old");
+        when(mapper.selectProcessable(1L)).thenReturn(snapshot);
+        Executor executor = mock(Executor.class);
+        service(executor).recover(snapshot);
+        verify(mapper).replaceTask(any(), eq("old"), eq(3));
+        verifyNoInteractions(executor, chunks);
+    }
+
+    private DocumentProcessingService service(Executor executor) {
+        return new DocumentProcessingService(executor, mapper, chunks, access);
+    }
+
+    private Document document(int status) {
         Document document = new Document();
-        document.setId(id);
-        document.setUserId(userId);
+        document.setId(1L);
+        document.setUserId(7L);
+        document.setKnowledgeBaseId(10L);
         document.setStatus(status);
-        document.setObjectKey("documents/7/1/test.pdf");
+        document.setObjectKey("documents/7/10/test.txt");
         return document;
     }
 }

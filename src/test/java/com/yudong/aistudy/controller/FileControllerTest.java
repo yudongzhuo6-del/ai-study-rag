@@ -31,7 +31,7 @@ class FileControllerTest {
     @Mock
     private DocumentProcessingService documentProcessingService;
     @Mock
-    private DocumentMapper documentMapper;
+    private com.yudong.aistudy.security.CurrentUser currentUser;
     @Mock
     private DocumentUploadValidationService validationService;
     @Mock
@@ -44,14 +44,15 @@ class FileControllerTest {
 
     @Test
     void duplicateFileIsRejectedBeforeObjectUpload() {
-        when(validationService.validate(file, 7L, 11L)).thenReturn("pdf");
+        when(currentUser.requireUserId()).thenReturn(7L);
+        when(validationService.validate(file, 11L)).thenReturn("pdf");
         when(validationService.calculateSha256(file)).thenReturn("same-hash");
         Document existingDocument = new Document();
         existingDocument.setId(42L);
         when(documentService.findByFileHash(11L, "same-hash")).thenReturn(existingDocument);
 
         BusinessException exception = assertThrows(BusinessException.class,
-                () -> controller.upload(file, 7L, 11L));
+                () -> controller.upload(file, 11L));
 
         assertEquals(HttpStatus.CONFLICT, exception.getStatus());
         assertEquals("The same file already exists in this knowledge base; existing documentId=42",

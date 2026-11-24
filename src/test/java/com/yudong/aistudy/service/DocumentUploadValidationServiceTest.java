@@ -21,19 +21,19 @@ import static org.mockito.Mockito.when;
 
 class DocumentUploadValidationServiceTest {
 
-    private KnowledgeBaseMapper knowledgeBaseMapper;
+    private KnowledgeBaseService knowledgeBaseService;
     private DocumentUploadValidationService service;
 
     @BeforeEach
     void setUp() {
         DocumentUploadProperties properties = new DocumentUploadProperties();
-        knowledgeBaseMapper = mock(KnowledgeBaseMapper.class);
-        service = new DocumentUploadValidationService(properties, knowledgeBaseMapper);
+        knowledgeBaseService = mock(KnowledgeBaseService.class);
+        service = new DocumentUploadValidationService(properties, knowledgeBaseService);
 
         KnowledgeBase knowledgeBase = new KnowledgeBase();
         knowledgeBase.setId(10L);
         knowledgeBase.setUserId(1L);
-        when(knowledgeBaseMapper.selectById(10L)).thenReturn(knowledgeBase);
+        when(knowledgeBaseService.requireOwnedKnowledgeBase(10L)).thenReturn(knowledgeBase);
     }
 
     @Test
@@ -41,7 +41,7 @@ class DocumentUploadValidationServiceTest {
         MockMultipartFile file = new MockMultipartFile(
                 "file", "notes.txt", "text/plain", "MinIO 测试".getBytes(StandardCharsets.UTF_8));
 
-        assertEquals("txt", service.validate(file, 1L, 10L));
+        assertEquals("txt", service.validate(file, 10L));
     }
 
     @Test
@@ -59,7 +59,7 @@ class DocumentUploadValidationServiceTest {
                 "file", "notes.docx",
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document", bytes.toByteArray());
 
-        assertEquals("docx", service.validate(file, 1L, 10L));
+        assertEquals("docx", service.validate(file, 10L));
     }
 
     @Test
@@ -68,7 +68,7 @@ class DocumentUploadValidationServiceTest {
                 "file", "script.exe", "application/octet-stream", new byte[]{1, 2, 3});
 
         BusinessException exception = assertThrows(BusinessException.class,
-                () -> service.validate(file, 1L, 10L));
+                () -> service.validate(file, 10L));
 
         assertEquals(HttpStatus.UNSUPPORTED_MEDIA_TYPE, exception.getStatus());
     }
@@ -79,7 +79,7 @@ class DocumentUploadValidationServiceTest {
                 "file", "fake.pdf", "application/pdf", "not a pdf".getBytes(StandardCharsets.UTF_8));
 
         BusinessException exception = assertThrows(BusinessException.class,
-                () -> service.validate(file, 1L, 10L));
+                () -> service.validate(file, 10L));
 
         assertEquals(HttpStatus.UNSUPPORTED_MEDIA_TYPE, exception.getStatus());
     }
@@ -90,29 +90,33 @@ class DocumentUploadValidationServiceTest {
                 "file", "fake.txt", "text/plain", new byte[]{1, 0, 2});
 
         BusinessException exception = assertThrows(BusinessException.class,
-                () -> service.validate(file, 1L, 10L));
+                () -> service.validate(file, 10L));
 
         assertEquals(HttpStatus.UNSUPPORTED_MEDIA_TYPE, exception.getStatus());
     }
 
     @Test
     void rejectsKnowledgeBaseOwnedByAnotherUser() {
+        when(knowledgeBaseService.requireOwnedKnowledgeBase(10L)).thenThrow(
+                new BusinessException(HttpStatus.NOT_FOUND, "Knowledge base not found"));
         MockMultipartFile file = new MockMultipartFile(
                 "file", "notes.txt", "text/plain", "text".getBytes(StandardCharsets.UTF_8));
 
         BusinessException exception = assertThrows(BusinessException.class,
-                () -> service.validate(file, 2L, 10L));
+                () -> service.validate(file, 10L));
 
-        assertEquals(HttpStatus.FORBIDDEN, exception.getStatus());
+        assertEquals(HttpStatus.NOT_FOUND, exception.getStatus());
     }
 
     @Test
     void rejectsMissingKnowledgeBase() {
+        when(knowledgeBaseService.requireOwnedKnowledgeBase(99L)).thenThrow(
+                new BusinessException(HttpStatus.NOT_FOUND, "Knowledge base not found"));
         MockMultipartFile file = new MockMultipartFile(
                 "file", "notes.txt", "text/plain", "text".getBytes(StandardCharsets.UTF_8));
 
         BusinessException exception = assertThrows(BusinessException.class,
-                () -> service.validate(file, 1L, 99L));
+                () -> service.validate(file, 99L));
 
         assertEquals(HttpStatus.NOT_FOUND, exception.getStatus());
     }

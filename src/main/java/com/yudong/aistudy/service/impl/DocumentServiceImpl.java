@@ -1,5 +1,10 @@
 package com.yudong.aistudy.service.impl;
 
+import org.springframework.http.HttpStatus;
+import com.yudong.aistudy.common.exception.BusinessException;
+import com.yudong.aistudy.service.KnowledgeBaseService;
+import com.yudong.aistudy.service.DocumentAccessService;
+import com.yudong.aistudy.security.CurrentUser;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.yudong.aistudy.mapper.DocumentChunkMapper;
 import com.yudong.aistudy.mapper.DocumentMapper;
@@ -46,10 +51,21 @@ public class DocumentServiceImpl implements DocumentService {
     @Autowired
     private ObjectStorageService objectStorageService;
 
+    @Autowired
+    private CurrentUser currentUser;
+
+    @Autowired
+    private KnowledgeBaseService knowledgeBaseService;
+
+    @Autowired
+    private DocumentAccessService documentAccessService;
+
     @Override
     public Long add(DocumentAddDTO dto) {
         Document document = new Document();
         BeanUtils.copyProperties(dto, document);
+        document.setUserId(currentUser.requireUserId());
+        knowledgeBaseService.requireOwnedKnowledgeBase(document.getKnowledgeBaseId());
         document.setStatus(DocumentStatus.PENDING);
 
         documentMapper.insert(document);
@@ -58,11 +74,14 @@ public class DocumentServiceImpl implements DocumentService {
 
     @Override
     public Document findByFileHash(Long knowledgeBaseId, String fileHash) {
+        Long userId = currentUser.requireUserId();
+        knowledgeBaseService.requireOwnedKnowledgeBase(knowledgeBaseId);
         if (knowledgeBaseId == null || fileHash == null || fileHash.isBlank()) {
             return null;
         }
         LambdaQueryWrapper<Document> queryWrapper = new LambdaQueryWrapper<>();
-        queryWrapper.eq(Document::getKnowledgeBaseId, knowledgeBaseId)
+        queryWrapper.eq(Document::getUserId, userId)
+                .eq(Document::getKnowledgeBaseId, knowledgeBaseId)
                 .eq(Document::getFileHash, fileHash)
                 .last("LIMIT 1");
         return documentMapper.selectOne(queryWrapper);
@@ -77,14 +96,19 @@ public class DocumentServiceImpl implements DocumentService {
         result.setChunkDeletedCount(0);
         result.setFileDeleted(false);
 
-        if (documentId == null) {
-            return result;
+        Document document = documentAccessService.requireOwnedDocument(documentId);
+        if (document.getStatus() != null && (document.getStatus() == DocumentStatus.PENDING
+                || document.getStatus() == DocumentStatus.PROCESSING)) {
+            throw new BusinessException(
+                    HttpStatus.CONFLICT, "Document is still being processed and cannot be deleted");
         }
-
-        Document document = documentMapper.selectById(documentId);
-        if (document == null) {
-            return result;
+        // Authorize again in the mutation itself, before any external side effects.
+        if (documentMapper.deleteOwned(documentId, currentUser.requireUserId(), document.getKnowledgeBaseId()) != 1) {
+            documentAccessService.requireOwnedDocument(documentId);
+            throw new BusinessException(
+                    HttpStatus.CONFLICT, "Document status changed; refresh and retry");
         }
+        result.setDocumentDeleted(true);
 
         String objectKey = document.resolveObjectKey();
         result.setFilePath(objectKey);
@@ -96,9 +120,6 @@ public class DocumentServiceImpl implements DocumentService {
         result.setChunkDeletedCount(chunkDeletedCount);
 
         deleteVectorIndexByDocumentId(documentId);
-
-        int documentDeletedCount = documentMapper.deleteById(documentId);
-        result.setDocumentDeleted(documentDeletedCount > 0);
 
         result.setFileDeleted(deleteStoredObject(document));
         clearRetrieveCache(document.getKnowledgeBaseId(), "document deleted, documentId=" + documentId);

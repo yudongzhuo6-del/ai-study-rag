@@ -1,9 +1,10 @@
 package com.yudong.aistudy.controller;
 
+import com.yudong.aistudy.service.DocumentAccessService;
+import com.yudong.aistudy.security.CurrentUser;
 import com.yudong.aistudy.common.result.Result;
 import com.yudong.aistudy.common.exception.BusinessException;
 import com.yudong.aistudy.config.properties.MinioProperties;
-import com.yudong.aistudy.mapper.DocumentMapper;
 import com.yudong.aistudy.model.dto.document.DocumentAddDTO;
 import com.yudong.aistudy.model.DocumentStatus;
 import com.yudong.aistudy.model.entity.Document;
@@ -41,7 +42,10 @@ public class FileController {
     private DocumentProcessingService documentProcessingService;
 
     @Autowired
-    private DocumentMapper documentMapper;
+    private CurrentUser currentUser;
+
+    @Autowired
+    private DocumentAccessService documentAccessService;
 
     @Autowired
     private DocumentUploadValidationService validationService;
@@ -51,9 +55,9 @@ public class FileController {
 
     @PostMapping("/upload")
     public Result<DocumentUploadResultVO> upload(@RequestParam("file") MultipartFile file,
-                                                  @RequestParam("userId") Long userId,
                                                   @RequestParam("knowledgeBaseId") Long knowledgeBaseId) {
-        String extension = validationService.validate(file, userId, knowledgeBaseId);
+        Long userId = currentUser.requireUserId();
+        String extension = validationService.validate(file, knowledgeBaseId);
         String fileHash = validationService.calculateSha256(file);
         String originalFilename = file.getOriginalFilename();
         Document existingDocument = documentService.findByFileHash(knowledgeBaseId, fileHash);
@@ -112,18 +116,8 @@ public class FileController {
     }
 
     @GetMapping("/{documentId}/download-url")
-    public Result<String> downloadUrl(@PathVariable Long documentId,
-                                      @RequestParam("userId") Long userId) {
-        if (userId == null || userId <= 0) {
-            throw new BusinessException(HttpStatus.BAD_REQUEST, "userId is required and must be positive");
-        }
-        Document document = documentMapper.selectById(documentId);
-        if (document == null) {
-            throw new BusinessException(HttpStatus.NOT_FOUND, "Document not found");
-        }
-        if (!userId.equals(document.getUserId())) {
-            throw new BusinessException(HttpStatus.FORBIDDEN, "Document does not belong to this user");
-        }
+    public Result<String> downloadUrl(@PathVariable Long documentId) {
+        Document document = documentAccessService.requireOwnedDocument(documentId);
         if (!document.isMinioStorage()) {
             throw new BusinessException(HttpStatus.CONFLICT,
                     "Legacy local document does not support a MinIO download URL");

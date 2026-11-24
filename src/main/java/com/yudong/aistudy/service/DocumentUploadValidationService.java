@@ -2,8 +2,6 @@ package com.yudong.aistudy.service;
 
 import com.yudong.aistudy.common.exception.BusinessException;
 import com.yudong.aistudy.config.properties.DocumentUploadProperties;
-import com.yudong.aistudy.mapper.KnowledgeBaseMapper;
-import com.yudong.aistudy.model.entity.KnowledgeBase;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
@@ -36,16 +34,16 @@ public class DocumentUploadValidationService {
     );
 
     private final DocumentUploadProperties properties;//调用配置类
-    private final KnowledgeBaseMapper knowledgeBaseMapper;
+    private final KnowledgeBaseService knowledgeBaseService;
 
     public DocumentUploadValidationService(DocumentUploadProperties properties,
-                                           KnowledgeBaseMapper knowledgeBaseMapper) {
+                                           KnowledgeBaseService knowledgeBaseService) {
         this.properties = properties;
-        this.knowledgeBaseMapper = knowledgeBaseMapper;
+        this.knowledgeBaseService = knowledgeBaseService;
     }
 
-    public String validate(MultipartFile file, Long userId, Long knowledgeBaseId) {
-        validateOwner(userId, knowledgeBaseId);
+    public String validate(MultipartFile file, Long knowledgeBaseId) {
+        knowledgeBaseService.requireOwnedKnowledgeBase(knowledgeBaseId);
         if (file == null || file.isEmpty()) {
             throw new BusinessException(HttpStatus.BAD_REQUEST, "File cannot be empty");
         }
@@ -81,22 +79,6 @@ public class DocumentUploadValidationService {
             return toHex(digest.digest());
         } catch (IOException | NoSuchAlgorithmException e) {
             throw new BusinessException(HttpStatus.BAD_REQUEST, "Cannot calculate uploaded file hash");
-        }
-    }
-
-    private void validateOwner(Long userId, Long knowledgeBaseId) {
-        if (userId == null || userId <= 0) {
-            throw new BusinessException(HttpStatus.BAD_REQUEST, "userId is required and must be positive");
-        }
-        if (knowledgeBaseId == null || knowledgeBaseId <= 0) {
-            throw new BusinessException(HttpStatus.BAD_REQUEST, "knowledgeBaseId is required and must be positive");
-        }
-        KnowledgeBase knowledgeBase = knowledgeBaseMapper.selectById(knowledgeBaseId);
-        if (knowledgeBase == null) {
-            throw new BusinessException(HttpStatus.NOT_FOUND, "Knowledge base not found");
-        }
-        if (!userId.equals(knowledgeBase.getUserId())) {
-            throw new BusinessException(HttpStatus.FORBIDDEN, "Knowledge base does not belong to this user");
         }
     }
 

@@ -1,12 +1,9 @@
 package com.yudong.aistudy.service.impl;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.yudong.aistudy.config.properties.RetrieveProperties;
-import com.yudong.aistudy.mapper.DocumentMapper;
 import com.yudong.aistudy.model.dto.retrieval.RetrieveResult;
 import com.yudong.aistudy.model.dto.retrieval.RetrieveFilter;
 import com.yudong.aistudy.model.dto.retrieval.RetrievedChunk;
-import com.yudong.aistudy.model.entity.Document;
 import com.yudong.aistudy.rag.embedding.EmbeddingService;
 import com.yudong.aistudy.rag.query.QueryRewriteResult;
 import com.yudong.aistudy.rag.query.QueryRewriteService;
@@ -16,6 +13,7 @@ import com.yudong.aistudy.rag.retriever.RetrieverRequest;
 import com.yudong.aistudy.rag.vector.VectorUtils;
 import com.yudong.aistudy.service.DocumentRetrieveService;
 import com.yudong.aistudy.service.RedisCacheService;
+import com.yudong.aistudy.service.RetrievalScopeService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -36,8 +34,6 @@ public class DocumentRetrieveServiceImpl implements DocumentRetrieveService {
 
     private static final Logger log = LoggerFactory.getLogger(DocumentRetrieveServiceImpl.class);
 
-    private static final int DEFAULT_RETRIEVE_DOCUMENT_STATUS = 1;
-
     private static final String RETRIEVE_CACHE_PREFIX = "rag:retrieve:kb:";
 
     @Autowired
@@ -56,7 +52,10 @@ public class DocumentRetrieveServiceImpl implements DocumentRetrieveService {
     private QueryRewriteService queryRewriteService;
 
     @Autowired
-    private DocumentMapper documentMapper;
+    private RetrievalScopeService retrievalScopeService;
+
+    @Autowired
+    private com.yudong.aistudy.service.RetrievalResultGuard resultGuard;
 
     @Autowired
     private RedisCacheService redisCacheService;
@@ -69,6 +68,7 @@ public class DocumentRetrieveServiceImpl implements DocumentRetrieveService {
 
     @Override
     public RetrieveResult retrieve(String question, RetrieveFilter filter) {
+        RetrieveFilter effectiveFilter = retrievalScopeService.resolve(filter);
         RetrieveResult result = new RetrieveResult();
 
         if (question == null || question.trim().isEmpty()) {
@@ -77,7 +77,6 @@ public class DocumentRetrieveServiceImpl implements DocumentRetrieveService {
             return result;
         }
 
-        RetrieveFilter effectiveFilter = resolveEffectiveFilter(filter);
         List<Long> effectiveDocumentIds = effectiveFilter.effectiveDocumentIds();
         if (effectiveDocumentIds.isEmpty()) {
             result.setChunks(Collections.emptyList());
@@ -104,6 +103,7 @@ public class DocumentRetrieveServiceImpl implements DocumentRetrieveService {
                     effectiveFilter.effectiveDocumentTypes(),
                     effectiveDocumentIds
             );
+            cachedResult.setChunks(resultGuard.revalidate(cachedResult.getChunks(), effectiveFilter));
             return cachedResult;
         }
 
@@ -150,7 +150,8 @@ public class DocumentRetrieveServiceImpl implements DocumentRetrieveService {
                 questionVector.length
         );
 
-        List<RetrievedChunk> recalledChunks = hybridRetrieverService.retrieve(retrieverRequest);
+        List<RetrievedChunk> recalledChunks = resultGuard.revalidate(
+                hybridRetrieverService.retrieve(retrieverRequest), effectiveFilter);
 
         rerankService.rerank(originalQuestion, recalledChunks);
         List<RetrievedChunk> thresholdChunks = filterByFinalScore(recalledChunks);
@@ -177,6 +178,7 @@ public class DocumentRetrieveServiceImpl implements DocumentRetrieveService {
                 getMinFinalScore()
         );
 
+        result.setChunks(resultGuard.revalidate(result.getChunks(), effectiveFilter));
         cacheRetrieveResult(cacheKey, result);
         return result;
     }
@@ -225,7 +227,7 @@ public class DocumentRetrieveServiceImpl implements DocumentRetrieveService {
                 + "|vectorWeight=" + retrieveProperties.getVectorWeight()
                 + "|keywordWeight=" + retrieveProperties.getKeywordWeight();
 
-        return buildRetrieveCachePrefix(cacheKnowledgeBaseId) + sha256(source);
+        return buildRetrieveCachePrefix(cacheKnowledgeBaseId) + "v2:" + sha256(source);
     }
 
     private Long getSingleCacheKnowledgeBaseId(RetrieveFilter effectiveFilter) {
@@ -316,38 +318,4 @@ public class DocumentRetrieveServiceImpl implements DocumentRetrieveService {
         return retrieveProperties.getMinFinalScore();
     }
 
-    private RetrieveFilter resolveEffectiveFilter(RetrieveFilter filter) {
-        RetrieveFilter sourceFilter = filter == null ? new RetrieveFilter() : filter;
-        Integer status = sourceFilter.getStatus() == null ? DEFAULT_RETRIEVE_DOCUMENT_STATUS : sourceFilter.getStatus();
-        List<Long> requestedDocumentIds = sourceFilter.effectiveDocumentIds();
-        List<Long> requestedKnowledgeBaseIds = sourceFilter.effectiveKnowledgeBaseIds();
-        List<String> requestedDocumentTypes = sourceFilter.effectiveDocumentTypes();
-
-        LambdaQueryWrapper<Document> queryWrapper = new LambdaQueryWrapper<>();
-        queryWrapper.select(Document::getId)
-                .eq(Document::getStatus, status);
-        if (sourceFilter.getUserId() != null) {
-            queryWrapper.eq(Document::getUserId, sourceFilter.getUserId());
-        }
-        if (!requestedKnowledgeBaseIds.isEmpty()) {
-            queryWrapper.in(Document::getKnowledgeBaseId, requestedKnowledgeBaseIds);
-        }
-        if (!requestedDocumentIds.isEmpty()) {
-            queryWrapper.in(Document::getId, requestedDocumentIds);
-        }
-        if (!requestedDocumentTypes.isEmpty()) {
-            queryWrapper.in(Document::getType, requestedDocumentTypes);
-        }
-
-        List<Document> documents = documentMapper.selectList(queryWrapper);
-        RetrieveFilter effectiveFilter = new RetrieveFilter();
-        effectiveFilter.setUserId(sourceFilter.getUserId());
-        effectiveFilter.setKnowledgeBaseIds(requestedKnowledgeBaseIds);
-        effectiveFilter.setStatus(status);
-        effectiveFilter.setDocumentTypes(requestedDocumentTypes);
-        effectiveFilter.setDocumentIds(documents.stream()
-                .map(Document::getId)
-                .toList());
-        return effectiveFilter;
-    }
 }

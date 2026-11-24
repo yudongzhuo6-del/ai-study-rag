@@ -15,6 +15,9 @@ public class EvalRun {
     @TableId(type = IdType.AUTO)
     private Long id;
 
+    @TableField("user_id")
+    private Long userId;
+
     @TableField("dataset_id")
     private Long datasetId;
 

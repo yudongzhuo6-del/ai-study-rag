@@ -2,6 +2,6 @@ package com.yudong.aistudy.service;
 
 public interface DocumentChunkService {
 
-    void processDocument(Long documentId, String objectKey);
+    void processDocument(com.yudong.aistudy.model.DocumentTask task);
 
 }

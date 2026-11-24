@@ -12,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class EvalDiagnosisServiceImplTest {
 
-    private final EvalDiagnosisServiceImpl service = new EvalDiagnosisServiceImpl(null, null);
+    private final EvalDiagnosisServiceImpl service = new EvalDiagnosisServiceImpl(null);
 
     @Test
     void diagnosePrioritizesRetrievalRecallWhenGoldenChunksAreMissed() {

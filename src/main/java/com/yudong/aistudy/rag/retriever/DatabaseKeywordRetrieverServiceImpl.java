@@ -1,6 +1,7 @@
 package com.yudong.aistudy.rag.retriever;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.yudong.aistudy.service.RetrievalScopeService;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.yudong.aistudy.config.properties.RetrieveProperties;
 import com.yudong.aistudy.mapper.DocumentChunkMapper;
@@ -20,6 +21,7 @@ import java.util.PriorityQueue;
 public class DatabaseKeywordRetrieverServiceImpl implements KeywordRetrieverService {
 
     private final DocumentChunkMapper documentChunkMapper;
+    private final RetrievalScopeService scopes;
 
     private final RetrieveProperties retrieveProperties;
 
@@ -30,8 +32,9 @@ public class DatabaseKeywordRetrieverServiceImpl implements KeywordRetrieverServ
     public DatabaseKeywordRetrieverServiceImpl(DocumentChunkMapper documentChunkMapper,
                                                RetrieveProperties retrieveProperties,
                                                KeywordScorer keywordScorer,
-                                               Bm25Scorer bm25Scorer) {
+                                               Bm25Scorer bm25Scorer, RetrievalScopeService scopes) {
         this.documentChunkMapper = documentChunkMapper;
+        this.scopes = scopes;
         this.retrieveProperties = retrieveProperties;
         this.keywordScorer = keywordScorer;
         this.bm25Scorer = bm25Scorer;
@@ -39,6 +42,8 @@ public class DatabaseKeywordRetrieverServiceImpl implements KeywordRetrieverServ
 
     @Override
     public List<RetrievedChunk> retrieveTopK(RetrieverRequest request) {
+        request = scopes.restrictRequest(request);
+        if (request.getFilter().effectiveDocumentIds().isEmpty()) return Collections.emptyList();
         if (request == null) {
             return Collections.emptyList();
         }
@@ -54,7 +59,7 @@ public class DatabaseKeywordRetrieverServiceImpl implements KeywordRetrieverServ
             return Collections.emptyList();
         }
 
-        LambdaQueryWrapper<DocumentChunk> queryWrapper = new LambdaQueryWrapper<>();
+        LambdaQueryWrapper<DocumentChunk> queryWrapper = scopes.chunkQuery(request.getFilter());
         queryWrapper
                 .isNotNull(DocumentChunk::getContent)
                 .and(wrapper -> {

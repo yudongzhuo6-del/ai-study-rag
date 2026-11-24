@@ -1,0 +1,25 @@
+info:
+  name: RAG问答
+  type: http
+  seq: 4
+
+http:
+  method: POST
+  url: http://localhost:8080/chat/ask
+  body:
+    type: json
+    data: |
+      {
+        "question": "青岚项目的预算是多少？",
+        "userId": 1,
+        "knowledgeBaseId": 1,
+        "documentId": 4
+      }
+  auth: inherit
+
+settings:
+  encodeUrl: true
+  timeout: 0
+  followRedirects: true
+  maxRedirects: 5
+  forwardAuthorizationHeader: false

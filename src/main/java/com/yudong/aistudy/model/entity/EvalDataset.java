@@ -15,6 +15,9 @@ public class EvalDataset {
     @TableId(type = IdType.AUTO)
     private Long id;
 
+    @TableField("user_id")
+    private Long userId;
+
     private String name;
 
     private String description;

@@ -1,6 +1,7 @@
 package com.yudong.aistudy.service;
 
-import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.yudong.aistudy.model.DocumentTask;
+import java.util.UUID;
 import com.yudong.aistudy.common.exception.BusinessException;
 import com.yudong.aistudy.mapper.DocumentMapper;
 import com.yudong.aistudy.model.DocumentStatus;
@@ -23,102 +24,80 @@ public class DocumentProcessingService {
     private final Executor documentTaskExecutor;
     private final DocumentMapper documentMapper;
     private final DocumentChunkService documentChunkService;
+    private final DocumentAccessService documentAccessService;
 
     public DocumentProcessingService(@Qualifier("documentTaskExecutor") Executor documentTaskExecutor,
                                      DocumentMapper documentMapper,
-                                     DocumentChunkService documentChunkService) {
+                                     DocumentChunkService documentChunkService, DocumentAccessService documentAccessService) {
         this.documentTaskExecutor = documentTaskExecutor;
         this.documentMapper = documentMapper;
         this.documentChunkService = documentChunkService;
+        this.documentAccessService = documentAccessService;
     }
 
     public boolean submit(Long documentId) {
-        Document document = documentMapper.selectById(documentId);
-        if (document == null || document.getStatus() == null || document.getStatus() != DocumentStatus.PENDING) {
+        Document document = documentMapper.selectProcessable(documentId);
+        if (!validSource(document) || document.getStatus() != DocumentStatus.PENDING) {
             return false;
         }
-        String objectKey = document.resolveObjectKey();
+        DocumentTask task = DocumentTask.from(document, UUID.randomUUID().toString());
+        if (documentMapper.reserveTask(task) != 1) return false;
+        return enqueue(task);
+    }
+
+    private boolean enqueue(DocumentTask task) {
         try {
-            documentTaskExecutor.execute(() -> processPendingDocument(documentId, objectKey));
+            documentTaskExecutor.execute(() -> processPendingDocument(task));
             return true;
         } catch (java.util.concurrent.RejectedExecutionException e) {
-            markPendingAsFailed(documentId, QUEUE_FULL_ERROR);
-            log.warn("Document processing task rejected, documentId={}", documentId, e);
+            documentMapper.transitionTask(task, DocumentStatus.PENDING, DocumentStatus.FAILED, QUEUE_FULL_ERROR);
+            log.warn("Document processing task rejected, documentId={}", task.documentId(), e);
             return false;
         }
     }
 
-    public DocumentProcessStatusVO getStatus(Long documentId, Long userId) {
-        return toStatusVO(requireOwnedDocument(documentId, userId));
+    private boolean validSource(Document document) {
+        return document != null && document.getStatus() != null && document.getUserId() != null
+                && document.getUserId() > 0 && document.getKnowledgeBaseId() != null
+                && document.resolveObjectKey() != null && !document.resolveObjectKey().isBlank();
     }
 
-    public DocumentProcessStatusVO retry(Long documentId, Long userId) {
-        Document document = requireOwnedDocument(documentId, userId);
+    public DocumentProcessStatusVO getStatus(Long documentId) {
+        return toStatusVO(documentAccessService.requireOwnedDocument(documentId));
+    }
+
+    public DocumentProcessStatusVO retry(Long documentId) {
+        Document document = documentAccessService.requireOwnedDocument(documentId);
         if (document.getStatus() == null || document.getStatus() != DocumentStatus.FAILED) {
             throw new BusinessException(HttpStatus.CONFLICT, "Only failed documents can be retried");
         }
 
-        LambdaUpdateWrapper<Document> retryUpdate = new LambdaUpdateWrapper<>();
-        retryUpdate.eq(Document::getId, documentId)
-                .eq(Document::getStatus, DocumentStatus.FAILED)
-                .set(Document::getStatus, DocumentStatus.PENDING)
-                .set(Document::getProcessError, null);
-        if (documentMapper.update(null, retryUpdate) != 1) {
+        if (documentMapper.retryOwned(documentId, document.getUserId(), document.getKnowledgeBaseId()) != 1) {
+            documentAccessService.requireOwnedDocument(documentId);
             throw new BusinessException(HttpStatus.CONFLICT, "Document status changed; refresh and retry");
         }
         submit(documentId);
-        return toStatusVO(documentMapper.selectById(documentId));
+        return toStatusVO(documentAccessService.requireOwnedDocument(documentId));
     }
 
-    public void recover(Document document) {
-        if (document == null || document.getId() == null || document.getStatus() == null) {
+    public void recover(Document snapshot) {
+        if (snapshot == null || snapshot.getId() == null || snapshot.getStatus() == null) return;
+        if (snapshot.getStatus() != DocumentStatus.PENDING && snapshot.getStatus() != DocumentStatus.PROCESSING) return;
+        Document current = documentMapper.selectProcessable(snapshot.getId());
+        if (!validSource(current)) return;
+        DocumentTask task = DocumentTask.from(current, UUID.randomUUID().toString());
+        // Compare the recovery scan's generation and status, so a stale scan cannot reset a newer task.
+        if (documentMapper.replaceTask(task, snapshot.getProcessToken(), snapshot.getStatus()) == 1) {
+            enqueue(task);
+        }
+    }
+
+    private void processPendingDocument(DocumentTask task) {
+        if (documentMapper.transitionTask(task, DocumentStatus.PENDING, DocumentStatus.PROCESSING, null) != 1) {
+            log.info("Stale or already claimed document task skipped, documentId={}", task.documentId());
             return;
         }
-        if (document.getStatus() == DocumentStatus.PROCESSING) {
-            LambdaUpdateWrapper<Document> reset = new LambdaUpdateWrapper<>();
-            reset.eq(Document::getId, document.getId())
-                    .eq(Document::getStatus, DocumentStatus.PROCESSING)
-                    .set(Document::getStatus, DocumentStatus.PENDING)
-                    .set(Document::getProcessError, "Recovered after application restart");
-            documentMapper.update(null, reset);
-        }
-        submit(document.getId());
-    }
-
-    private void processPendingDocument(Long documentId, String objectKey) {
-        LambdaUpdateWrapper<Document> claim = new LambdaUpdateWrapper<>();
-        claim.eq(Document::getId, documentId)
-                .eq(Document::getStatus, DocumentStatus.PENDING)
-                .set(Document::getStatus, DocumentStatus.PROCESSING)
-                .set(Document::getProcessError, null);
-        if (documentMapper.update(null, claim) != 1) {
-            log.info("Document processing skipped because task was already claimed, documentId={}", documentId);
-            return;
-        }
-        documentChunkService.processDocument(documentId, objectKey);
-    }
-
-    private void markPendingAsFailed(Long documentId, String error) {
-        LambdaUpdateWrapper<Document> update = new LambdaUpdateWrapper<>();
-        update.eq(Document::getId, documentId)
-                .eq(Document::getStatus, DocumentStatus.PENDING)
-                .set(Document::getStatus, DocumentStatus.FAILED)
-                .set(Document::getProcessError, error);
-        documentMapper.update(null, update);
-    }
-
-    private Document requireOwnedDocument(Long documentId, Long userId) {
-        if (userId == null || userId <= 0) {
-            throw new BusinessException(HttpStatus.BAD_REQUEST, "userId is required and must be positive");
-        }
-        Document document = documentMapper.selectById(documentId);
-        if (document == null) {
-            throw new BusinessException(HttpStatus.NOT_FOUND, "Document not found");
-        }
-        if (!userId.equals(document.getUserId())) {
-            throw new BusinessException(HttpStatus.FORBIDDEN, "Document does not belong to this user");
-        }
-        return document;
+        documentChunkService.processDocument(task);
     }
 
     private DocumentProcessStatusVO toStatusVO(Document document) {

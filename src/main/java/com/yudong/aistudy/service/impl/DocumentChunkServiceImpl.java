@@ -1,7 +1,8 @@
 package com.yudong.aistudy.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.yudong.aistudy.model.DocumentTask;
+import java.util.ArrayList;
 import com.yudong.aistudy.config.properties.ChunkDedupProperties;
 import com.yudong.aistudy.mapper.DocumentChunkMapper;
 import com.yudong.aistudy.mapper.DocumentMapper;
@@ -21,7 +22,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.InputStream;
 import java.util.List;
@@ -64,67 +66,95 @@ public class DocumentChunkServiceImpl implements DocumentChunkService {
     @Autowired
     private ObjectStorageService objectStorageService;
 
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
     @Override
-    @Transactional
-    public void processDocument(Long documentId, String objectKey) {
+    public void processDocument(DocumentTask task) {
         try {
-            deleteChunksByDocumentId(documentId);
-            vectorIndexService.deleteByDocumentId(documentId);
-
-            Document currentDocument = documentMapper.selectById(documentId);
-            String filename = currentDocument == null ? objectKey : currentDocument.getName();
+            Document current = requireActive(task);
             String content;
-            try (InputStream inputStream = objectStorageService.download(objectKey)) {
-                content = TextParser.parse(inputStream, filename);
+            try (InputStream input = objectStorageService.download(task.objectKey())) {
+                content = TextParser.parse(input, current.getName());
             }
-            List<String> chunks = semanticTextSplitterService.split(content);
-            int originalChunkCount = chunks.size();
-            chunks = chunkDedupService.dedup(chunks);
-            log.info(
-                    "Document chunk dedup finished, documentId={}, originalCount={}, dedupedCount={}, removedCount={}",
-                    documentId,
-                    originalChunkCount,
-                    chunks.size(),
-                    originalChunkCount - chunks.size()
-            );
-
+            List<String> chunks = chunkDedupService.dedup(semanticTextSplitterService.split(content));
+            List<DocumentChunk> prepared = new ArrayList<>();
             int index = 1;
             for (String chunk : chunks) {
-                String contentHash = chunkDedupService.calculateHash(chunk);
-                DocumentChunk reusableChunk = findReusableChunk(currentDocument, chunk, contentHash);
-                String vector = reusableChunk == null ? embeddingService.embed(chunk) : reusableChunk.getVectorId();
-
+                requireActive(task);
+                String hash = chunkDedupService.calculateHash(chunk);
+                DocumentChunk reused = findReusableChunk(current, chunk, hash);
+                String vector = reused == null ? embeddingService.embed(chunk) : reused.getVectorId();
+                requireActive(task);
                 DocumentChunk entity = new DocumentChunk();
-                entity.setDocumentId(documentId);
+                entity.setDocumentId(task.documentId());
                 entity.setContent(chunk);
                 entity.setChunkIndex(index++);
-                entity.setContentHash(contentHash);
+                entity.setContentHash(hash);
                 entity.setVectorId(vector);
-
-                chunkMapper.insert(entity);
-                vectorIndexService.upsertChunk(entity, VectorUtils.parseVector(vector));
-
-                if (reusableChunk != null) {
-                    log.info(
-                            "Document chunk embedding reused, documentId={}, chunkId={}, sourceChunkId={}, contentHash={}",
-                            documentId,
-                            entity.getId(),
-                            reusableChunk.getId(),
-                            contentHash
-                    );
-                }
+                prepared.add(entity);
             }
-
-            updateDocumentStatus(documentId, DocumentStatus.SUCCESS, null);
-            clearRetrieveCache(currentDocument, "document processed, documentId=" + documentId);
+            publish(task, prepared);
+            clearCacheQuietly(current);
+        } catch (StaleTaskException e) {
+            log.info("Document task no longer owns its attempt; stopped, documentId={}", task.documentId());
         } catch (Exception e) {
-            deleteChunksByDocumentId(documentId);
-            deleteVectorIndexByDocumentIdQuietly(documentId);
-            updateDocumentStatus(documentId, DocumentStatus.FAILED, summarizeError(e));
-            clearRetrieveCache(documentMapper.selectById(documentId), "document process failed, documentId=" + documentId);
-            log.error("Failed to process document chunks, documentId={}, objectKey={}", documentId, objectKey, e);
+            failTask(task, e);
+            log.error("Failed to process document, documentId={}", task.documentId(), e);
         }
     }
+
+    private Document requireActive(DocumentTask task) {
+        Document document = documentMapper.selectActiveTask(task);
+        if (document == null) throw new StaleTaskException();
+        return document;
+    }
+
+    private void publish(DocumentTask task, List<DocumentChunk> chunks) {
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            if (documentMapper.lockActiveTask(task) == null) throw new StaleTaskException();
+            deleteChunksByDocumentId(task.documentId());
+            vectorIndexService.deleteByDocumentId(task.documentId());
+            for (DocumentChunk entity : chunks) {
+                chunkMapper.insert(entity);
+                vectorIndexService.upsertChunk(entity, VectorUtils.parseVector(entity.getVectorId()));
+            }
+            if (documentMapper.transitionTask(task, DocumentStatus.PROCESSING, DocumentStatus.SUCCESS, null) != 1) {
+                throw new StaleTaskException();
+            }
+        });
+    }
+
+    private void failTask(DocumentTask task, Exception failure) {
+        try {
+            // Publication has rolled back. Re-lock and recheck the attempt before external cleanup;
+            // a deadlock may have released the original locks before control returned to Java.
+            Document failed = new TransactionTemplate(transactionManager).execute(status -> {
+                Document document = documentMapper.lockActiveTask(task);
+                if (document == null) return null; // Never clean up or overwrite a newer attempt.
+                deleteChunksByDocumentId(task.documentId());
+                deleteVectorIndexByDocumentIdQuietly(task.documentId());
+                if (documentMapper.transitionTask(task, DocumentStatus.PROCESSING,
+                        DocumentStatus.FAILED, summarizeError(failure)) != 1) throw new StaleTaskException();
+                return document;
+            });
+            if (failed != null) clearCacheQuietly(failed);
+        } catch (Exception cleanupFailure) {
+            log.error("Document failure cleanup could not finish; recovery required, documentId={}",
+                    task.documentId(), cleanupFailure);
+        }
+    }
+
+    private void clearCacheQuietly(Document document) {
+        try {
+            clearRetrieveCache(document, "document processing completed");
+        } catch (RuntimeException e) {
+            // Cache outages must not turn an already committed SUCCESS into FAILED.
+            log.warn("Document cache invalidation failed, documentId={}", document.getId(), e);
+        }
+    }
+
+    private static class StaleTaskException extends RuntimeException {}
 
     private void clearRetrieveCache(Document document, String reason) {//清除redis缓存
         if (document == null || document.getKnowledgeBaseId() == null) {
@@ -150,17 +180,6 @@ public class DocumentChunkServiceImpl implements DocumentChunkService {
 
     private String buildBm25CachePrefix(Long knowledgeBaseId) {
         return BM25_CACHE_PREFIX + knowledgeBaseId + ":";
-    }
-
-    private void updateDocumentStatus(Long documentId, Integer status, String processError) {
-        if (documentId == null) {
-            return;
-        }
-        LambdaUpdateWrapper<Document> updateWrapper = new LambdaUpdateWrapper<>();
-        updateWrapper.eq(Document::getId, documentId)
-                .set(Document::getStatus, status)
-                .set(Document::getProcessError, processError);
-        documentMapper.update(null, updateWrapper);
     }
 
     private String summarizeError(Exception exception) {
@@ -206,6 +225,8 @@ public class DocumentChunkServiceImpl implements DocumentChunkService {
         LambdaQueryWrapper<DocumentChunk> chunkQueryWrapper = new LambdaQueryWrapper<>();
         chunkQueryWrapper.eq(DocumentChunk::getContentHash, contentHash)
                 .ne(DocumentChunk::getDocumentId, currentDocument.getId())
+                .apply("document_id IN (SELECT id FROM document WHERE user_id = {0} AND knowledge_base_id = {1} AND status = 1)",
+                        currentDocument.getUserId(), currentDocument.getKnowledgeBaseId())
                 .isNotNull(DocumentChunk::getVectorId)
                 .last("LIMIT " + REUSABLE_CHUNK_QUERY_LIMIT);
 
@@ -219,7 +240,7 @@ public class DocumentChunkServiceImpl implements DocumentChunkService {
             boolean sameKnowledgeBase = currentDocument.getKnowledgeBaseId().equals(sourceDocument.getKnowledgeBaseId());
             boolean sourceReady = sourceDocument.getStatus() != null
                     && sourceDocument.getStatus() == DocumentStatus.SUCCESS;
-            if (sameKnowledgeBase && sourceReady) {
+            if (sameKnowledgeBase && sourceReady && currentDocument.getUserId().equals(sourceDocument.getUserId())) {
                 return candidate;
             }
         }

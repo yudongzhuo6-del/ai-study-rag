@@ -18,12 +18,17 @@ public class QdrantVectorIndexServiceImpl implements VectorIndexService {
     private static final Logger log = LoggerFactory.getLogger(QdrantVectorIndexServiceImpl.class);
 
     private final RestTemplate restTemplate;
+    private final com.yudong.aistudy.service.RetrievalScopeService scopes;
 
     private final VectorIndexProperties vectorIndexProperties;
+    private final com.yudong.aistudy.mapper.DocumentChunkMapper chunkMapper;
 
     public QdrantVectorIndexServiceImpl(RestTemplate restTemplate,
-                                        VectorIndexProperties vectorIndexProperties) {
+                                        VectorIndexProperties vectorIndexProperties, com.yudong.aistudy.service.RetrievalScopeService scopes,
+                                        com.yudong.aistudy.mapper.DocumentChunkMapper chunkMapper) {
         this.restTemplate = restTemplate;
+        this.scopes = scopes;
+        this.chunkMapper = chunkMapper;
         this.vectorIndexProperties = vectorIndexProperties;
     }
 
@@ -51,6 +56,9 @@ public class QdrantVectorIndexServiceImpl implements VectorIndexService {
     @Override
     @SuppressWarnings("unchecked")
     public List<VectorIndexSearchResult> search(double[] queryVector, int topK, List<Long> documentIds) {
+        var scope = scopes.restrictDocuments(documentIds, null);
+        documentIds = scope.effectiveDocumentIds();
+        if (documentIds.isEmpty()) return new ArrayList<>();
         if (!vectorIndexProperties.isEnabled() || queryVector == null || queryVector.length == 0 || topK <= 0) {
             return new ArrayList<>();
         }
@@ -104,7 +112,12 @@ public class QdrantVectorIndexServiceImpl implements VectorIndexService {
                 topK,
                 results.size()
         );
-        return results;
+        if (results.isEmpty()) return results;
+        var ids = results.stream().map(VectorIndexSearchResult::getChunkId).toList();
+        var allowed = chunkMapper.selectList(scopes.chunkQuery(scope)
+                .in(DocumentChunk::getId, ids).select(DocumentChunk::getId)).stream()
+                .map(DocumentChunk::getId).collect(java.util.stream.Collectors.toSet());
+        return results.stream().filter(hit -> allowed.contains(hit.getChunkId())).toList();
     }
 
     @Override

@@ -1,6 +1,7 @@
 package com.yudong.aistudy.rag.retriever;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.yudong.aistudy.service.RetrievalScopeService;
 import com.yudong.aistudy.mapper.DocumentChunkMapper;
 import com.yudong.aistudy.model.dto.retrieval.RetrievedChunk;
 import com.yudong.aistudy.model.entity.DocumentChunk;
@@ -20,15 +21,19 @@ public class IndexedVectorRetrieverServiceImpl implements VectorRetrieverService
     private final VectorIndexService vectorIndexService;
 
     private final DocumentChunkMapper documentChunkMapper;
+    private final RetrievalScopeService scopes;
 
     public IndexedVectorRetrieverServiceImpl(VectorIndexService vectorIndexService,
-                                             DocumentChunkMapper documentChunkMapper) {
+                                             DocumentChunkMapper documentChunkMapper, RetrievalScopeService scopes) {
         this.vectorIndexService = vectorIndexService;
         this.documentChunkMapper = documentChunkMapper;
+        this.scopes = scopes;
     }
 
     @Override
     public List<RetrievedChunk> retrieveTopK(RetrieverRequest request) {
+        request = scopes.restrictRequest(request);
+        if (request.getFilter().effectiveDocumentIds().isEmpty()) return Collections.emptyList();
         if (request == null || request.getVectorTopK() <= 0
                 || request.getQueryVector() == null || request.getQueryVector().length == 0) {
             return Collections.emptyList();
@@ -58,7 +63,7 @@ public class IndexedVectorRetrieverServiceImpl implements VectorRetrieverService
             return Collections.emptyList();
         }
 
-        LambdaQueryWrapper<DocumentChunk> queryWrapper = new LambdaQueryWrapper<>();
+        LambdaQueryWrapper<DocumentChunk> queryWrapper = scopes.chunkQuery(request.getFilter());
         queryWrapper.in(DocumentChunk::getId, chunkIds);
         List<Long> documentIds = getDocumentIds(request);
         if (!documentIds.isEmpty()) {

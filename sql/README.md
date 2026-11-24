@@ -13,7 +13,7 @@
 ## 全新数据库
 
 执行 `docker compose up -d` 启动 MySQL，然后启动应用。Flyway 会自动执行
-`V1__init_schema.sql`，创建项目所需的全部 9 张表。
+从 `V1__init_schema.sql` 开始的全部迁移；`V5__add_app_user.sql` 新增用户表，当前共 10 张业务表。
 
 停止并重新启动容器不会重复执行已经成功的迁移，也不会清空数据。
 
