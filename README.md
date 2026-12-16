@@ -4,6 +4,8 @@
 
 > 当前仓库是后端服务，不包含 Web 前端。接口默认监听 `http://localhost:8080`。
 
+[架构与流程](docs/项目架构与核心业务流程.md) · [技术原理](docs/项目核心技术与实现原理.md) · [面试复习](docs/项目面试复习手册.md) · [交付与复验](docs/项目最终交付与后续优化清单.md)
+
 ## 功能特性
 
 - 支持上传 `txt`、`md`、`docx`、`pdf`，单文件默认最大 50 MB
@@ -72,7 +74,7 @@ macOS / Linux：
 cp .env.example .env
 ```
 
-至少填写以下配置：
+首次运行还需按[密钥说明](docs/用户认证与隔离实践.md)在启动进程中设置 JWT_PRIVATE_KEY_BASE64 和 JWT_PUBLIC_KEY_BASE64。已有 .env 请保留并按需补充。填写以下配置：
 
 ```dotenv
 ZHIPU_API_KEY=your_zhipu_api_key
@@ -141,7 +143,7 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/test
 已实现注册、登录和 JWT 认证。先调用 `POST /auth/register`、`POST /auth/login`，把返回的
 `data.accessToken` 保存到 `TOKEN` 环境变量，然后调用下列接口。完整步骤见
 [用户认证与隔离实践](docs/用户认证与隔离实践.md)。
-知识库和文档的用户数据隔离尚未实施；现有 `userId` 参数仍用于原有业务逻辑，不代表可信的当前用户身份。
+先用 POST /knowledge-base 创建自己的知识库，例如请求体 `{"name":"学习资料"}`。将下方 knowledgeBaseId 和文档路径中的 1 分别替换为实际返回的库 ID 和文档 ID。当前用户身份由 JWT 确定。
 
 ### 上传文档
 
@@ -186,6 +188,9 @@ curl -X POST "http://localhost:8080/chat/ask" \
 | --- | --- | --- |
 | `POST` | `/auth/register` | 注册，允许匿名访问 |
 | `POST` | `/auth/login` | 登录并获得 JWT，允许匿名访问 |
+| `POST` | `/knowledge-base` | 创建知识库 |
+| `GET` | `/knowledge-base/list` | 本人知识库 |
+| `GET` | `/knowledge-base/{id}` | 知识库详情 |
 | `GET` | `/test` | 服务连通性测试 |
 | `POST` | `/file/upload` | 上传并异步处理文档 |
 | `GET` | `/file/{documentId}/download-url` | 获取 MinIO 临时下载地址 |
